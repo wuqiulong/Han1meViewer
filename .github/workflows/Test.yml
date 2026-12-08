@@ -81,14 +81,26 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build unsigned APK
+      - name: Generate dummy keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          keytool -genkeypair -v \
+            -keystore "$HOME/.android/keystore.jks" \
+            -storetype JKS -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=CI Dummy, OU=CI, O=CI, L=CI, ST=CI, C=US"
+
+      - name: Build signed APK
         run: ./gradlew assembleRelease
         env:
+          KEYSTORE_PASSWORD: android
+          KEY_PASSWORD: android
+          KEY_ALIAS: androiddebugkey
           HA_GITHUB_TOKEN: ${{ secrets.HA_GITHUB_TOKEN }}
           HA1_VERSION_SOURCE: 'ci'
 
       - name: Upload APK Zip
         uses: actions/upload-artifact@v4
         with:
-          name: app-release-unsigned-${{ github.sha }}
+          name: app-release-${{ github.sha }}
           path: app/build/outputs/apk/release/Han1meViewer-v*.apk
