@@ -54,16 +54,13 @@ object PlayerDefaults {
     const val DEF_SUPER_RESOLUTION_INDEX = 0
 
     /**
-     * 可选倍速列表，从 0.1x 到 3.0x 共 13 档。
+     * 可选倍速列表，从 0.1x 到 8.0x 共 22 档。
      */
     val speedArray = floatArrayOf(
         0.1f, 0.3f, 0.5f, 0.75f,
-        0.5f, 0.75f,
         1.0f, 1.25f, 1.5f, 1.75f,
-        2.0f, 2.25f, 2.5f, 2.75f,
-        3.0f,
-        2.0f, 2.5f, 2.75f,
-        3.0f,3.5f,4.0f,4.5f,5.0f,5.5f,6.0f,6.5f,7.0f,7.5f,8.0f
+        2.0f, 2.25f, 2.5f, 2.75f, 3.0f,
+        3.5f, 4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f
     )
 
     /**
