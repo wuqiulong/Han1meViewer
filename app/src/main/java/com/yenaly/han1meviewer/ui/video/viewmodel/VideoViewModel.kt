@@ -24,7 +24,6 @@ import com.yenaly.han1meviewer.ui.component.feedback.GlobalToasts
 import com.yenaly.han1meviewer.ui.viewmodel.UiEffect
 import com.yenaly.han1meviewer.util.text.TagLocalizer
 import com.yenaly.han1meviewer.util.analytics.HAnalytics
-import com.yenaly.han1meviewer.util.ext.dp
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +49,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import kotlin.math.abs
@@ -73,7 +74,6 @@ class VideoViewModel @Inject constructor(
         val selectedTabIndex: Int = 0,
         val isAppBarExpanded: Boolean = true,
         val isInPipMode: Boolean = false,
-        val playerHeightDp: Int = 250.dp,
         // 相关影片在别处展示时（独立标签页开关开启，或平板横屏分栏布局），简介底部不显示相关列表
         val hideRelatedInIntro: Boolean = false,
     )
@@ -229,10 +229,6 @@ class VideoViewModel @Inject constructor(
                 FirebaseConstants.PARAM_VIDEO_CODE to videoCode,
             )
         }
-    }
-
-    fun setPlayerHeightDp(playerHeightDp: Int) {
-        _videoHostUiStateFlow.update { it.copy(playerHeightDp = playerHeightDp) }
     }
 
     fun resolveTagSearchKey(tag: String): String = TagLocalizer.resolveSearchKey(tag)
@@ -515,6 +511,7 @@ class VideoViewModel @Inject constructor(
     }
 
     private val _forceRefresh = MutableSharedFlow<Unit>(replay = 1)
+    private val hKeyframeMutex = Mutex()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeKeyframe(videoCode: String): Flow<HKeyframeEntity?> {
@@ -533,24 +530,27 @@ class VideoViewModel @Inject constructor(
         hKeyframe: HKeyframeEntity.Keyframe,
     ) {
         viewModelScope.launch(Dispatchers.IO) {
-            val conflict = existing?.keyframes?.any { keyframeInDb ->
-                abs(keyframeInDb.position - hKeyframe.position) < MIN_H_KEYFRAME_SAVE_INTERVAL
-            } == true
-            if (conflict) {
-                Log.d("HKeyframe", "append_hkeyframe:time conflict: $hKeyframe")
-                _effects.emit(
-                    UiEffect.Toast(
-                        R.string.interval_must_greater_than_d,
-                        GlobalToasts.ToastLevel.ERROR,
-                        listOf(MIN_H_KEYFRAME_SAVE_INTERVAL / 1_000L),
+            hKeyframeMutex.withLock {
+                val latest = DatabaseRepo.HKeyframe.findBy(videoCode) ?: existing
+                val conflict = latest?.keyframes?.any { keyframeInDb ->
+                    abs(keyframeInDb.position - hKeyframe.position) < MIN_H_KEYFRAME_SAVE_INTERVAL
+                } == true
+                if (conflict) {
+                    Log.d("HKeyframe", "append_hkeyframe:time conflict: $hKeyframe")
+                    _effects.emit(
+                        UiEffect.Toast(
+                            R.string.interval_must_greater_than_d,
+                            GlobalToasts.ToastLevel.ERROR,
+                            listOf(MIN_H_KEYFRAME_SAVE_INTERVAL / 1_000L),
+                        )
                     )
-                )
-                return@launch
+                    return@withLock
+                }
+                DatabaseRepo.HKeyframe.appendKeyframe(videoCode, title, hKeyframe)
+                Log.d("HKeyframe", "append_hkeyframe:$hKeyframe DONE!")
+                _effects.emit(UiEffect.Toast(R.string.add_success, GlobalToasts.ToastLevel.SUCCESS))
+                _forceRefresh.emit(Unit)
             }
-            DatabaseRepo.HKeyframe.appendKeyframe(videoCode, title, hKeyframe)
-            Log.d("HKeyframe", "append_hkeyframe:$hKeyframe DONE!")
-            _effects.emit(UiEffect.Toast(R.string.add_success, GlobalToasts.ToastLevel.SUCCESS))
-            _forceRefresh.emit(Unit)
         }
     }
 

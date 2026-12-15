@@ -13,6 +13,7 @@ import com.yenaly.han1meviewer.logic.prefs.Preferences
 import com.yenaly.han1meviewer.constant.USER_AGENT
 import com.yenaly.han1meviewer.logic.network.HProxySelector
 import com.yenaly.han1meviewer.ui.component.feedback.GlobalToasts
+import com.yenaly.han1meviewer.ui.player.PlayerErrorReason
 import com.yenaly.han1meviewer.util.ui.AnimeShaders
 import com.yenaly.han1meviewer.util.ui.AnimeShaders.getCert
 import `is`.xyz.mpv.MPVLib
@@ -100,15 +101,22 @@ class MpvKernel(
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** [prepare] 之前 setSurface 缓存的 surface，loadfile 后挂载。 */
-    private var pendingSurface: Surface? = null
-
-    /** 当前已 attach 的 surface。 */
+    /** 非持有者仅缓存本页的 surface，prepare 接管后再挂到全局 mpv。 */
     private var currentSurface: Surface? = null
+
+    @Volatile
+    private var requestedSurfaceSize: String? = null
 
     /** surface 未就绪时延迟加载的文件路径与请求。 */
     private var pendingPath: String? = null
     private var pendingRequest: MediaRequest? = null
+
+    /** 当前请求是否指向本地文件：失败时用于区分网络错误与文件损坏。 */
+    @Volatile
+    private var sourceIsLocal = false
+
+    /** 打开媒体地址失败时的原因（[prepareUri] 写入，[prepare] 上报）。 */
+    private var prepareFailureReason: PlayerErrorReason? = null
 
     private val certFile = getCert(context)
 
@@ -195,7 +203,11 @@ class MpvKernel(
                                         "${STALL_TO_ERROR_WINDOW_MS / 1000}s, report ERROR",
                             )
                             stopStallWatchdog()
-                            listener?.onError(IllegalStateException("playback stalled"))
+                            listener?.onError(
+                                IllegalStateException("playback stalled"),
+                                if (sourceIsLocal) PlayerErrorReason.FILE_CORRUPTED
+                                else PlayerErrorReason.NETWORK,
+                            )
                             return
                         }
                         stallCheckpointAtMs = now
@@ -239,7 +251,10 @@ class MpvKernel(
         if (pendingLoad) {
             pendingLoad = false
             Log.e(TAG, "prepare timeout, report ERROR")
-            listener?.onError(IllegalStateException("prepare timeout"))
+            listener?.onError(
+                IllegalStateException("prepare timeout"),
+                PlayerErrorReason.TIMEOUT,
+            )
         }
     }
 
@@ -393,7 +408,7 @@ class MpvKernel(
         } catch (e: Exception) {
             GlobalToasts.show(e.message.orEmpty(), level = GlobalToasts.ToastLevel.ERROR)
         }
-        observedProperties.forEach { (name, type) ->
+        observedProperties.forEach { [name, type] ->
             MPVLib.observeProperty(name, type)
         }
         MPVLib.addObserver(mpvEventObserver)
@@ -401,6 +416,7 @@ class MpvKernel(
 
     /** 网络地址直接播放；本地 file/content URI 转 `fd://`。 */
     private fun prepareUri(uri: Uri): String? {
+        prepareFailureReason = null
         return when (uri.scheme) {
             "http", "https" -> uri.toString()
 
@@ -411,13 +427,22 @@ class MpvKernel(
                     Log.d(TAG, "Detached FD = $detachFd")
                     pfdFilePath = true
                     if (detachFd != null) "fd://$detachFd" else null
+                } catch (e: SecurityException) {
+                    Log.e(TAG, "No permission to open local file: $uri", e)
+                    prepareFailureReason = PlayerErrorReason.PERMISSION_DENIED
+                    null
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    Log.e(TAG, "Failed to open local file: $uri", e)
+                    prepareFailureReason = PlayerErrorReason.FILE_NOT_FOUND
                     null
                 }
             }
 
-            else -> null
+            else -> {
+                Log.e(TAG, "Unsupported URI scheme: ${uri.scheme}")
+                prepareFailureReason = PlayerErrorReason.SOURCE_UNAVAILABLE
+                null
+            }
         }
     }
 
@@ -450,15 +475,26 @@ class MpvKernel(
 
     override fun prepare(request: MediaRequest) {
         claimMpvOwnership()
+        currentSurface?.let { MPVLib.attachSurface(it) }
         init()
         if (request.url.isEmpty()) {
             Log.e(TAG, "视频链接为空")
+            listener?.onError(null, PlayerErrorReason.SOURCE_UNAVAILABLE)
             return
         }
         Log.i(TAG, "URL Link = ${request.url}")
         MPVLib.setOptionString("force-window", "yes")
 
-        val path = prepareUri(request.url.toUri()) ?: return
+        val uri = request.url.toUri()
+        val scheme = uri.scheme?.lowercase()
+        sourceIsLocal = scheme == "file" || scheme == "content"
+        val path = prepareUri(uri)
+        if (path == null) {
+            val reason = prepareFailureReason ?: PlayerErrorReason.SOURCE_UNAVAILABLE
+            Log.e(TAG, "Cannot prepare media source: ${request.url} ($reason)")
+            listener?.onError(null, reason)
+            return
+        }
         applyHttpHeaders(request.headers)
         if (currentSurface != null) {
             loadFile(path, request)
@@ -531,6 +567,7 @@ class MpvKernel(
 
     override fun setSurface(surface: Surface?) {
         currentSurface = surface
+        if (myGeneration == 0L || myGeneration != mpvGeneration.get()) return
         if (surface != null) {
             MPVLib.attachSurface(surface)
             // surface 迟到：补上被延迟的 loadfile
@@ -547,10 +584,16 @@ class MpvKernel(
     }
 
     override fun onSurfaceSizeChanged(width: Int, height: Int) {
-        Log.d(TAG, "onSurfaceSizeChanged ${width}x$height")
-        // vo 渲染提示，允许延迟；同步写在核心繁忙时会阻塞到 ANR，移出主线程
+        val generation = myGeneration
+        if (generation == 0L || generation != mpvGeneration.get() || width <= 0 || height <= 0) return
+        val size = "${width}x$height"
+        if (requestedSurfaceSize == size) return
+        requestedSurfaceSize = size
+        // 只应用当前内核最近请求的尺寸，丢弃切页、重试前排队的旧请求。
         mpvControlThread.execute {
-            MPVLib.setPropertyString("android-surface-size", "${width}x$height")
+            if (generation == mpvGeneration.get() && requestedSurfaceSize == size) {
+                MPVLib.setPropertyString("android-surface-size", size)
+            }
         }
     }
 
@@ -585,6 +628,7 @@ class MpvKernel(
     }
 
     override fun release() {
+        requestedSurfaceSize = null
         stopStallWatchdog()
         cancelPrepareTimeout()
         fileActive = false
@@ -607,7 +651,7 @@ class MpvKernel(
         }
         mainHandler.postDelayed({ releaseCurrentPfd("mpv-release") }, 200)
         currentSurface = null
-        pendingSurface = null
+        myGeneration = 0L
         pendingPath = null
         pendingRequest = null
         listener = null
@@ -696,6 +740,7 @@ class MpvKernel(
                     }
 
                     MPVLib.mpvEventId.MPV_EVENT_PLAYBACK_RESTART -> {
+                        if (fileActive) listener?.onVideoFrameReady()
                         // 暂停态也会发 RESTART（预加载初始化、暂停 seek、vo 重配）：
                         // 暂停中视为就绪，只有真正在播才上报 onPlaying
                         if (corePaused) {
@@ -714,7 +759,11 @@ class MpvKernel(
                             pendingLoad -> {
                                 pendingLoad = false
                                 releaseCurrentPfd("MPV_EVENT_END_FILE(error)")
-                                listener?.onError(null)
+                                listener?.onError(
+                                    null,
+                                    if (sourceIsLocal) PlayerErrorReason.FILE_CORRUPTED
+                                    else PlayerErrorReason.NETWORK,
+                                )
                             }
 
                             fileActive -> {
@@ -733,7 +782,11 @@ class MpvKernel(
                                         "stream ended at ${mpvTimePos}s / ${mpvDuration}s, treat as error",
                                     )
                                     releaseCurrentPfd("MPV_EVENT_END_FILE(interrupted)")
-                                    listener?.onError(null)
+                                    listener?.onError(
+                                        null,
+                                        if (sourceIsLocal) PlayerErrorReason.FILE_CORRUPTED
+                                        else PlayerErrorReason.NETWORK,
+                                    )
                                 }
                             }
 

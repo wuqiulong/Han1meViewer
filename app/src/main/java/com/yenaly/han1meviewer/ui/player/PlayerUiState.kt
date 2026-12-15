@@ -70,11 +70,17 @@ data class PlayerUiState(
     /** 视频像素高，未就绪为 0。 */
     val videoHeight: Int = 0,
 
+    /** 当前媒体的渲染输出已有画面，包括预加载时的暂停帧。 */
+    val hasVideoFrame: Boolean = false,
+
     /** 封面 URL，起播前展示。 */
     val posterUrl: String? = null,
 
     /** 是否已设置可用媒体（false 时中键点击提示无法获取链接）。 */
     val hasMedia: Boolean = false,
+
+    /** 播放失败原因（仅 [PlayerState.ERROR] 态有效；重新加载/重试时清空）。 */
+    val errorReason: PlayerErrorReason? = null,
 
     /**
      * 总时长（ms），未知为 0。
